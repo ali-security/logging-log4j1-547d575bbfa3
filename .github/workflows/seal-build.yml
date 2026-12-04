@@ -1,0 +1,111 @@
+name: seal-build
+
+# log4j 1.2.17 has no upstream GitHub Actions CI. This workflow reproduces the
+# project's own Maven build: `mvn verify` compiles for Java 1.4 (pom.xml
+# maven-compiler-plugin source/target 1.4), runs the regression suite through
+# the antrun `runAll` execution (tests/build.xml), and packages the OSGi bundle jar.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "tests/build.xml target to run instead of runAll (e.g. SocketServer); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      MAVEN_VERSION: 3.6.3
+    steps:
+      - uses: actions/checkout@v4
+
+      # actions/setup-java no longer lists JDK 7 for any distribution; fetch the
+      # final Zulu 7 build from Azul's CDN and hand it to setup-java as a jdkfile.
+      - name: Cache Zulu JDK 7 download
+        id: jdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/zulu7.tar.gz
+          key: ${{ runner.os }}-${{ runner.arch }}-zulu7.56.0.11-ca-jdk7.0.352
+
+      - name: Download Zulu JDK 7
+        if: steps.jdk-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL -o ~/zulu7.tar.gz https://cdn.azul.com/zulu/bin/zulu7.56.0.11-ca-jdk7.0.352-linux_x64.tar.gz
+
+      - name: Set up JDK 7
+        uses: actions/setup-java@v4
+        with:
+          distribution: jdkfile
+          jdkFile: /home/runner/zulu7.tar.gz
+          java-version: "7.0.352"
+          architecture: x64
+          cache: maven
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: ${{ runner.os }}-${{ runner.arch }}-apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
+            | tar -xz -C "$HOME"
+
+      - name: Configure Maven
+        run: |
+          echo "$HOME/apache-maven-${MAVEN_VERSION}/bin" >> "$GITHUB_PATH"
+          mkdir -p ~/.m2
+          # pom.xml declares the defunct http://download.java.net/maven/2/ repository;
+          # route it to Maven Central so resolution does not stall on it.
+          cat > ~/.m2/settings.xml <<'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>java-net-to-central</id>
+                <mirrorOf>maven2-repository.dev.java.net</mirrorOf>
+                <url>https://repo.maven.apache.org/maven2</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+
+      - name: Build and test
+        run: |
+          set -o pipefail
+          java -version
+          mvn -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -B clean verify -Dmaven.site.skip=true -Dtests.target=${{ inputs.test-filter }} 2>&1 | tee build.log
+          else
+            mvn -B clean verify -Dmaven.site.skip=true 2>&1 | tee build.log
+          fi
+
+      - name: Test summary
+        if: always() && hashFiles('build.log') != ''
+        run: |
+          awk '
+            /\[junit\] Running / { name = $NF; next }
+            /\[junit\] Tests run:/ && name != "" {
+              line = $0; sub(/.*Tests run: /, "", line)
+              split(line, f, /[,:] */)
+              run += f[1]; fail += f[3]; err += f[5]; suites++
+              printf "  %-60s %s\n", name, line
+              name = ""
+            }
+            END {
+              printf "\nJUnit suites: %d  Tests run: %d, Failures: %d, Errors: %d, Passed: %d\n", suites, run, fail, err, run - fail - err
+              print "Skipped: none (JUnit 3.8 has no skip mechanism; every test in the suites above executed)"
+            }' build.log
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
